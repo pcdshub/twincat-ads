@@ -927,6 +927,8 @@ asynStatus adsAsynPortDriver::resolveSymbolInfo(uint16_t amsClientPort)
             e.symbolLower         = symLower;
             e.size                = info.size;
             e.adst                = (uint32_t)info.dataType;
+            e.group               = info.iGroup;
+            e.offset              = info.iOffset;
             e.datatype            = std::string(info.symDataType ? info.symDataType : "");
             e.resolved            = false; /* handle assigned by resolveSymbolHandles() */
 
@@ -2452,7 +2454,12 @@ asynStatus adsAsynPortDriver::updateParamInfoWithPLCInfo(uint16_t amsClientPort,
             paramInfo->plcSize              = e.size;
             paramInfo->hSymbolicHandle      = e.handle;
             paramInfo->bSymbolicHandleValid = true;
-            fromDict                        = true;
+            // Mark the symbol info as known, or the first read or write of this
+            // param fetches it again with one ADS round trip per record.
+            paramInfo->plcAbsAdrGroup  = e.group;
+            paramInfo->plcAbsAdrOffset = e.offset;
+            paramInfo->plcAbsAdrValid  = true;
+            fromDict                   = true;
         }
     }
 

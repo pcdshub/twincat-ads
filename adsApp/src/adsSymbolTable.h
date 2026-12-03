@@ -140,6 +140,8 @@ struct AdsSymbolDictEntry
     std::string pvName;      // EPICS PV name
     uint32_t size   = 0;     // byte size
     uint32_t adst   = 0;     // ADST_* type code
+    uint32_t group  = 0;     // index group from the symbol info
+    uint32_t offset = 0;     // index offset from the symbol info
     uint32_t handle = 0;     // ADS variable handle — filled by SUMUP
     bool resolved   = false; // true after handle obtained
 };
