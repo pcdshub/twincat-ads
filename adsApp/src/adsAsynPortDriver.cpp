@@ -199,6 +199,29 @@ static void buildDrvInfoCache()
     dbFreeEntry(pdb);
 }
 
+/* Symbol name of a cached drvInfo key ("port\0drvInfo") on this port: the last
+ * '/'-delimited token with the trailing '?' or '=' stripped. Empty for another port,
+ * an .ADR. command or an .AMSPORTSTATE. local, which have no PLC symbol. */
+static std::string symbolFromDrvInfoKey(const std::string& key, const char* port)
+{
+    size_t sep = key.find('\0');
+    if (sep == std::string::npos)
+        return std::string();
+    if (key.compare(0, sep, port) != 0 || strlen(port) != sep)
+        return std::string();
+    std::string drvI = key.substr(sep + 1);
+    if (drvI.find(".ADR.") != std::string::npos)
+        return std::string();
+    if (drvI.find(".AMSPORTSTATE.") != std::string::npos)
+        return std::string();
+
+    size_t slash    = drvI.rfind('/');
+    std::string sym = (slash != std::string::npos) ? drvI.substr(slash + 1) : drvI;
+    if (!sym.empty() && (sym.back() == '?' || sym.back() == '='))
+        sym.resize(sym.size() - 1);
+    return sym;
+}
+
 
 /** Callback hook for EPICS state.
  * \param[in] state EPICS state
@@ -229,6 +252,7 @@ static void getEpicsState(initHookState state)
         gettimeofday(&start, NULL);
         break;
     case initHookAfterInitDatabase:
+        adsAsynPortObj->dropInitValues();
         gettimeofday(&now, NULL);
         timersub(&now, &start, &diff);
         printf("Database initialization took %ld.%06ld seconds.\n", diff.tv_sec, diff.tv_usec);
@@ -676,6 +700,167 @@ asynStatus adsAsynPortDriver::resolveSymbolHandles(uint16_t amsClientPort)
 }
 
 /*
+ * prefetchOutputValues()
+ *
+ * asyn device support reads the current PLC value of every output record during
+ * record init. Done one record at a time that is one ADS round trip per output record
+ * (4668 on kfe-motion, about a minute of the boot). Read them all here with
+ * SUMUP_READ by handle, in chunks, right after the handles are resolved. Each value is
+ * used once by takeInitValue() and the rest are dropped after record init by
+ * dropInitValues(), so values can be at most one iocInit old.
+ *
+ * Failures are not errors: an entry without a value falls back to the direct read.
+ */
+asynStatus adsAsynPortDriver::prefetchOutputValues(uint16_t amsClientPort)
+{
+    static const char* functionName = "prefetchOutputValues";
+    const size_t MAX_SUBS           = 500;
+    const size_t MAX_DATA_BYTES     = 64 * 1024; // per chunk, response data without status words
+    const uint32_t MAX_VALUE_BYTES  = 4096;      // larger symbols keep the direct read
+
+    /* output records of this port whose symbol has a handle */
+    std::vector<AdsSymbolDictEntry*> entries;
+    {
+        std::unordered_map<AdsSymbolDictEntry*, int> seen;
+        for (const auto& kv : s_drvInfoCache)
+        {
+            if (kv.second.out.empty())
+                continue;
+            std::string sym = symbolFromDrvInfoKey(kv.first, portName);
+            if (sym.empty())
+                continue;
+            std::transform(sym.begin(),
+                           sym.end(),
+                           sym.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            auto it = symbolDict_.find(sym);
+            if (it == symbolDict_.end())
+                continue;
+            AdsSymbolDictEntry* e = &it->second;
+            if (!e->resolved || e->size == 0 || e->size > MAX_VALUE_BYTES || seen.count(e))
+                continue;
+            seen[e] = 1;
+            entries.push_back(e);
+        }
+    }
+    if (entries.empty())
+        return asynSuccess;
+
+    AmsAddr remote;
+    remote.netId = remoteNetId_;
+    remote.port  = amsportDefault_; // the dictionary only holds port amsportDefault_ handles
+
+    size_t nChunks = 0;
+    size_t nOK     = 0;
+    size_t start   = 0;
+    while (start < entries.size())
+    {
+        /* chunk by sub-request count and by response size */
+        size_t end       = start;
+        size_t dataBytes = 0;
+        while (end < entries.size() && end - start < MAX_SUBS &&
+               (end == start || dataBytes + entries[end]->size <= MAX_DATA_BYTES))
+        {
+            dataBytes += entries[end]->size;
+            ++end;
+        }
+        const size_t n = end - start;
+        ++nChunks;
+
+        std::vector<uint32_t> req(n * 3);
+        for (size_t i = 0; i < n; ++i)
+        {
+            req[i * 3 + 0] = ADSIGRP_SYM_VALBYHND;
+            req[i * 3 + 1] = entries[start + i]->handle;
+            req[i * 3 + 2] = entries[start + i]->size;
+        }
+        std::vector<uint8_t> resp(n * sizeof(uint32_t) + dataBytes);
+        uint32_t bytesRead = 0;
+
+        long rc = AdsSyncReadWriteReqEx2(amsClientPort,
+                                         &remote,
+                                         ADSIGRP_SUMUP_READ,
+                                         (uint32_t)n,
+                                         (uint32_t)resp.size(),
+                                         resp.data(),
+                                         (uint32_t)(req.size() * sizeof(uint32_t)),
+                                         req.data(),
+                                         &bytesRead);
+        if (rc != 0 || bytesRead != resp.size())
+        {
+            asynPrint(pasynUserSelf,
+                      ASYN_TRACE_ERROR,
+                      "%s::%s: chunk %zu failed rc=0x%lx bytesRead=%u expected=%zu, "
+                      "%zu records keep the direct read\n",
+                      driverName,
+                      functionName,
+                      nChunks,
+                      rc,
+                      bytesRead,
+                      resp.size(),
+                      n);
+            start = end;
+            continue;
+        }
+
+        /* status words first, then each value at its requested size */
+        const uint8_t* data = resp.data() + n * sizeof(uint32_t);
+        for (size_t i = 0; i < n; ++i)
+        {
+            AdsSymbolDictEntry* e = entries[start + i];
+            uint32_t status;
+            memcpy(&status, resp.data() + i * sizeof(uint32_t), sizeof(status));
+            if (status == 0)
+            {
+                e->initValue.assign(data, data + e->size);
+                ++nOK;
+            }
+            data += e->size;
+        }
+        start = end;
+    }
+    initValuesHeld_ = nOK > 0;
+
+    asynPrint(pasynUserSelf,
+              ASYN_TRACE_ERROR,
+              "%s::%s: %zu/%zu output record values read in %zu chunk(s)\n",
+              driverName,
+              functionName,
+              nOK,
+              entries.size(),
+              nChunks);
+    return asynSuccess;
+}
+
+/* Copy the prefetched value of paramInfo's symbol into dest (plcSize bytes) and forget
+ * it. False when there is none, so the caller reads from the PLC. */
+bool adsAsynPortDriver::takeInitValue(const adsParamInfo* paramInfo, char* dest)
+{
+    if (!initValuesHeld_ || paramInfo->isAdrCommand || paramInfo->amsPort != amsportDefault_)
+        return false;
+    std::string key(paramInfo->plcAdrStr);
+    std::transform(
+        key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+    auto it = symbolDict_.find(key);
+    if (it == symbolDict_.end() || it->second.initValue.empty() ||
+        it->second.initValue.size() != paramInfo->plcSize)
+        return false;
+    memcpy(dest, it->second.initValue.data(), paramInfo->plcSize);
+    std::vector<uint8_t>().swap(it->second.initValue);
+    return true;
+}
+
+/* Record init is over: later reads must see the live PLC value. */
+void adsAsynPortDriver::dropInitValues()
+{
+    lock();
+    for (auto& kv : symbolDict_)
+        std::vector<uint8_t>().swap(kv.second.initValue);
+    initValuesHeld_ = false;
+    unlock();
+}
+
+/*
  * resolveSymbolInfo()
  *
  * Populates symbolDict_ directly from TwinCAT for every ADS symbol
@@ -699,32 +884,7 @@ asynStatus adsAsynPortDriver::resolveSymbolInfo(uint16_t amsClientPort)
 
     for (const auto& kv : s_drvInfoCache)
     {
-        const std::string& key = kv.first;
-        size_t sep             = key.find('\0');
-        if (sep == std::string::npos)
-            continue;
-        std::string entryPort = key.substr(0, sep);
-        std::string drvI      = key.substr(sep + 1);
-
-        if (entryPort != std::string(portName))
-            continue;
-
-        if (drvI.find(".ADR.") != std::string::npos)
-            continue;
-        if (drvI.find(".AMSPORTSTATE.") != std::string::npos)
-            continue;
-
-        /* extract symbol name — last '/'-delimited token, trailing '?'/'=' stripped */
-        std::string sym;
-        size_t slash = drvI.rfind('/');
-        if (slash != std::string::npos)
-            sym = drvI.substr(slash + 1);
-        else
-            sym = drvI;
-
-        if (!sym.empty() && (sym.back() == '?' || sym.back() == '='))
-            sym.resize(sym.size() - 1);
-
+        std::string sym = symbolFromDrvInfoKey(kv.first, portName);
         if (sym.empty())
             continue;
 
@@ -2258,6 +2418,7 @@ asynStatus adsAsynPortDriver::drvUserCreate(asynUser* pasynUser,
                           functionName);
                 exit(-1);
             }
+            prefetchOutputValues(amsClientPort);
         }
     }
     /*───────────────────────── */
@@ -6317,8 +6478,11 @@ asynStatus adsAsynPortDriver::adsReadParam(uint16_t amsClientPort,
     std::vector<char> data(paramInfo->plcSize);
     uint32_t bytesRead = 0;
 
-    *error = AdsSyncReadReqEx2(
-        amsClientPort, &amsServer, group, offset, paramInfo->plcSize, data.data(), &bytesRead);
+    if (takeInitValue(paramInfo, data.data()))
+        bytesRead = paramInfo->plcSize; // record init: value read by prefetchOutputValues()
+    else
+        *error = AdsSyncReadReqEx2(
+            amsClientPort, &amsServer, group, offset, paramInfo->plcSize, data.data(), &bytesRead);
 
     if (*error)
     {
