@@ -2282,7 +2282,10 @@ asynStatus adsAsynPortDriver::drvUserCreate(asynUser* pasynUser,
                   functionName,
                   index,
                   drvInfo);
-        return asynPortDriver::drvUserCreate(pasynUser, drvInfo, pptypeName, psize);
+        // The base drvUserCreate() would only look the index up again with a linear,
+        // case-insensitive scan of the parameter list (O(N^2) over iocInit for large IOCs).
+        pasynUser->reason = index;
+        return asynSuccess;
     }
 
     if (!vcnt++)
@@ -2327,7 +2330,12 @@ asynStatus adsAsynPortDriver::drvUserCreate(asynUser* pasynUser,
         return asynError;
     }
 
-    status = createParam(drvInfo, paramInfo->asynType, &index);
+    // createParam() checks for duplicates with a linear, case-insensitive scan of every
+    // existing name. drvInfo strings share long prefixes ("ADSPORT=851/POLL_RATE=1/GVL..."),
+    // so each comparison would run far into the string. A unique leading number makes the
+    // comparison stop within a few characters. Lookups by drvInfo use createdParamsMap_.
+    std::string paramName = "#" + std::to_string(adsParamArrayCount_) + " " + drvInfoStr;
+    status                = createParam(paramName.c_str(), paramInfo->asynType, &index);
     if (status != asynSuccess)
     {
         asynPrint(
@@ -2394,8 +2402,8 @@ asynStatus adsAsynPortDriver::drvUserCreate(asynUser* pasynUser,
               index,
               elapsed_us);
 
-    return asynPortDriver::drvUserCreate(
-        pasynUser, drvInfo, pptypeName, psize); //Assigns pasynUser->reason;
+    pasynUser->reason = index;
+    return asynSuccess;
 }
 
 /** Update parameter with info from PLC (variable size, type and abs addr).
