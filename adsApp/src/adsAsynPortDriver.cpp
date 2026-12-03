@@ -6314,11 +6314,11 @@ asynStatus adsAsynPortDriver::adsReadParam(uint16_t amsClientPort,
         offset = paramInfo->hSymbolicHandle;
     }
 
-    char* data         = new char[paramInfo->plcSize];
+    std::vector<char> data(paramInfo->plcSize);
     uint32_t bytesRead = 0;
 
     *error = AdsSyncReadReqEx2(
-        amsClientPort, &amsServer, group, offset, paramInfo->plcSize, (void*)data, &bytesRead);
+        amsClientPort, &amsServer, group, offset, paramInfo->plcSize, data.data(), &bytesRead);
 
     if (*error)
     {
@@ -6351,7 +6351,7 @@ asynStatus adsAsynPortDriver::adsReadParam(uint16_t amsClientPort,
     asynStatus stat = asynSuccess;
     if (updateAsynPar)
     {
-        stat = adsUpdateParameterLock(paramInfo, (const void*)data, bytesRead);
+        stat = adsUpdateParameterLock(paramInfo, (const void*)data.data(), bytesRead);
     }
 
     return stat;
