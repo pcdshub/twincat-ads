@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 /**
  * AdsSymbolUploadInfo2 – returned by ADSIGRP_SYM_UPLOADINFO2 (0xF00F).
@@ -140,8 +141,13 @@ struct AdsSymbolDictEntry
     std::string pvName;      // EPICS PV name
     uint32_t size   = 0;     // byte size
     uint32_t adst   = 0;     // ADST_* type code
+    uint32_t group  = 0;     // index group from the symbol info
+    uint32_t offset = 0;     // index offset from the symbol info
     uint32_t handle = 0;     // ADS variable handle — filled by SUMUP
     bool resolved   = false; // true after handle obtained
+    // Value read by prefetchOutputValues() during iocInit; used once by the init read of
+    // an output record, dropped after record init. Empty when there is none.
+    std::vector<uint8_t> initValue;
 };
 
 /** key = lowercase symbol path */

@@ -317,6 +317,10 @@ class adsAsynPortDriver : public asynPortDriver
     std::unordered_map<std::string, AdsSymbolDictEntry> symbolDict_;
     asynStatus resolveSymbolInfo(uint16_t amsClientPort);
     asynStatus resolveSymbolHandles(uint16_t amsClientPort);
+    asynStatus prefetchOutputValues(uint16_t amsClientPort);
+    bool takeInitValue(const adsParamInfo* paramInfo, char* dest);
+    void dropInitValues();
+    bool initValuesHeld_  = false; // prefetched values not yet dropped
     bool symInfoResolved_ = false;
 
 #ifdef ADS_UNIT_TEST
